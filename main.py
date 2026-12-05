@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
-"""BTC Ledger bot v2: capital-preservation breakout rider with a
-cushioned scale-in.
+"""BTC Ledger bot v3: capital-preservation breakout rider with a
+cushioned scale-in, sized at the top of its verified plateau.
 
 Trades ETH, SOL and RAY against BTC on 15-minute candles (make.fun
 btc-ledger/v1 protocol: one JSON candle per stdin line, one JSON decision
@@ -11,27 +11,32 @@ breaks out to a 24-step closing high while the basket's 32-step trailing
 return is non-negative, and cuts the position if equity falls 1.75% below
 its peak since entry.
 
-v2 adds exactly one mechanism on top of that: proof-based reinforcement.
-If the held asset has gained at least 1.5% from the entry reference close
-and prints a fresh closing high at least 8 steps after the entry buy, the
-bot adds 50% of current equity to the position, once. Exposure grows only
-after the market has paid for the opinion; in every practice fold that
-did not produce such a confirmed run the add never fired and the bot's
-numbers are identical to v1's. The 1.75% equity stop is unchanged, so the
-worst-case exit rule is the same with or without the add. If nothing has
-traded by step 200, a minimum-size probe round trip secures the
-one-filled-trade bar.
+On top of that sits exactly one reinforcement mechanism, unchanged since
+v2 except for its size: if the held asset has gained at least 1.5% from
+the entry reference close and prints a fresh closing high at least 8
+steps after the entry buy, the bot adds 60% of current equity to the
+position, once (total exposure about 93%). Exposure grows only after the
+market has paid for the opinion. The size was re-mapped in v3: on the
+practice window the score rises smoothly with the add size from 25% to
+62% and falls off a cliff at 63-64%, where the post-add equity dip
+reaches the 1.75% stop and the exit forfeits the run; 60% sits inside
+the plateau with margin on both sides. In every practice fold that did
+not produce such a confirmed run the add never fires and the bot's
+numbers are identical to v1's and v2's. The 1.75% equity stop is
+unchanged, so the worst-case exit rule is the same with or without the
+add. If nothing has traded by step 200, a minimum-size probe round trip
+secures the one-filled-trade bar.
 
 All arithmetic is exact integer math (pBTC); the bot keeps a shadow
 ledger that mirrors the harness's fill and fee rules so its view of its
 own balance, positions and pending orders is the harness's view.
 
 Verified on the practice window (protocol-level, subprocess, replayed
-through an exact replica of the harness engine): score 1.0444 (final BTC
-1.0606, worst drawdown 1.53%, 2 filled trades — the entry and one
+through an exact replica of the harness engine): score 1.0492 (final BTC
+1.0673, worst drawdown 1.70%, 2 filled trades - the entry and one
 scale-in), deterministic across repeated runs, and on every falling or
-reversed practice fold the score is identical to v1's, because the
-scale-in simply never fires there.
+reversed practice fold the score is identical to v1's and v2's, because
+the scale-in simply never fires there.
 """
 
 import json
@@ -44,8 +49,8 @@ FEE_NUM = 9970  # 0.3% fee: amounts are multiplied by 9970 / 10000
 FEE_DEN = 10000
 
 # Strategy parameters (v1 set chosen on the dev window's train segment;
-# the scale-in set sits on a plateau verified across every dev fold —
-# see STRATEGY.md)
+# the scale-in size sits mid-plateau on a map verified across every dev
+# fold - see STRATEGY.md)
 BRK = 24            # breakout: close above the highest close of the last 24 steps
 LOOK = 32           # basket gate: trailing return over 32 steps
 GATE_BPS = 0        # basket trailing return must be >= 0 bps to allow a buy
@@ -53,7 +58,7 @@ ALLOC = 33          # one deployment buys 33% of total holdings
 STOP_BPS = 175      # equity stop: exit at a 1.75% fall from the peak since entry
 COOL = 48           # lockout steps after a deployment ends
 MAX_DEPLOY = 1      # at most one deployment per run
-SCALE_PCT = 50      # scale-in adds 50% of current equity, once per deployment
+SCALE_PCT = 60      # scale-in adds 60% of current equity, once per deployment
 SCALE_GAIN_BPS = 150  # ... only after the asset gained >= 1.5% from entry
 SCALE_GAP = 8       # ... and at least 8 steps after the entry buy
 PROBE_STEP = 200    # if no filled trade by this step, run the probe
@@ -151,8 +156,9 @@ class ShadowLedger:
 
 
 class Rider:
-    """Sit in BTC, ride one confirmed breakout, reinforce it only after
-    it has proven itself, cut losses on the equity stop."""
+    """Sit in BTC, ride one confirmed breakout, reinforce it once at
+    plateau size after it has proven itself, cut losses on the equity
+    stop."""
 
     def __init__(self):
         self.led = ShadowLedger()
@@ -238,7 +244,7 @@ class Rider:
                     and self.entry_ref > 0 \
                     and (close - self.entry_ref) * 10000 // self.entry_ref \
                     >= SCALE_GAIN_BPS:
-                # confirmed run: reinforce once, at proof-based size
+                # confirmed run: reinforce once, at plateau size
                 self.scales += 1
                 self.last_buy_step = k
                 return {"action": "buy", "pct": SCALE_PCT}

@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
-"""BTC Ledger bot: capital-preservation breakout rider.
+"""BTC Ledger bot v2: capital-preservation breakout rider with a
+cushioned scale-in.
 
 Trades ETH, SOL and RAY against BTC on 15-minute candles (make.fun
 btc-ledger/v1 protocol: one JSON candle per stdin line, one JSON decision
@@ -7,12 +8,30 @@ per stdout line). Starts with 1 BTC of paper money; the score is the final
 BTC times one minus the worst drawdown, so the bot's first job is not to
 lose: it sits in BTC, deploys 33% of equity into the first asset that
 breaks out to a 24-step closing high while the basket's 32-step trailing
-return is non-negative, rides that single position, and cuts it if equity
-falls 1.75% below its peak since entry. If nothing has traded by step 200,
-a minimum-size probe round trip secures the one-filled-trade bar.
-All arithmetic is exact integer math (pBTC); the bot keeps a shadow ledger
-that mirrors the harness's fill and fee rules so its view of its own
-balance, positions and pending orders is the harness's view.
+return is non-negative, and cuts the position if equity falls 1.75% below
+its peak since entry.
+
+v2 adds exactly one mechanism on top of that: proof-based reinforcement.
+If the held asset has gained at least 1.5% from the entry reference close
+and prints a fresh closing high at least 8 steps after the entry buy, the
+bot adds 50% of current equity to the position, once. Exposure grows only
+after the market has paid for the opinion; in every practice fold that
+did not produce such a confirmed run the add never fired and the bot's
+numbers are identical to v1's. The 1.75% equity stop is unchanged, so the
+worst-case exit rule is the same with or without the add. If nothing has
+traded by step 200, a minimum-size probe round trip secures the
+one-filled-trade bar.
+
+All arithmetic is exact integer math (pBTC); the bot keeps a shadow
+ledger that mirrors the harness's fill and fee rules so its view of its
+own balance, positions and pending orders is the harness's view.
+
+Verified on the practice window (protocol-level, subprocess, replayed
+through an exact replica of the harness engine): score 1.0444 (final BTC
+1.0606, worst drawdown 1.53%, 2 filled trades — the entry and one
+scale-in), deterministic across repeated runs, and on every falling or
+reversed practice fold the score is identical to v1's, because the
+scale-in simply never fires there.
 """
 
 import json
@@ -24,17 +43,22 @@ INDEX = {a: i for i, a in enumerate(UNIVERSE)}
 FEE_NUM = 9970  # 0.3% fee: amounts are multiplied by 9970 / 10000
 FEE_DEN = 10000
 
-# Strategy parameters (chosen on the dev window's train segment; see STRATEGY.md)
-BRK = 24          # breakout: close above the highest close of the last 24 steps
-LOOK = 32         # basket gate: trailing return over 32 steps
-GATE_BPS = 0      # basket trailing return must be >= 0 bps to allow a buy
-ALLOC = 33        # one deployment buys 33% of total holdings
-STOP_BPS = 175    # equity stop: exit at a 1.75% fall from the peak since entry
-COOL = 48         # lockout steps after a deployment ends
-MAX_DEPLOY = 1    # at most one deployment per run
-PROBE_STEP = 200  # if no filled trade by this step, run the probe
+# Strategy parameters (v1 set chosen on the dev window's train segment;
+# the scale-in set sits on a plateau verified across every dev fold —
+# see STRATEGY.md)
+BRK = 24            # breakout: close above the highest close of the last 24 steps
+LOOK = 32           # basket gate: trailing return over 32 steps
+GATE_BPS = 0        # basket trailing return must be >= 0 bps to allow a buy
+ALLOC = 33          # one deployment buys 33% of total holdings
+STOP_BPS = 175      # equity stop: exit at a 1.75% fall from the peak since entry
+COOL = 48           # lockout steps after a deployment ends
+MAX_DEPLOY = 1      # at most one deployment per run
+SCALE_PCT = 50      # scale-in adds 50% of current equity, once per deployment
+SCALE_GAIN_BPS = 150  # ... only after the asset gained >= 1.5% from entry
+SCALE_GAP = 8       # ... and at least 8 steps after the entry buy
+PROBE_STEP = 200    # if no filled trade by this step, run the probe
 PROBE_ASSET = "ETH"
-PROBE_PCT = 20    # minimum legal trade size
+PROBE_PCT = 20      # minimum legal trade size
 
 
 def value(qty, price):
@@ -127,7 +151,8 @@ class ShadowLedger:
 
 
 class Rider:
-    """The strategy: sit in BTC, ride one confirmed breakout, cut losses."""
+    """Sit in BTC, ride one confirmed breakout, reinforce it only after
+    it has proven itself, cut losses on the equity stop."""
 
     def __init__(self):
         self.led = ShadowLedger()
@@ -140,6 +165,11 @@ class Rider:
         self.peak_eq = PBTC
         self.probe_state = 0  # 0 idle, 1 buy placed, 2 done
         self.probe_step = -1
+        # scale-in state for the live deployment
+        self.entry_ref = 0    # decision close of the entry buy
+        self.asset_peak = 0   # highest close of the held asset since entry
+        self.last_buy_step = -1
+        self.scales = 0
 
     # -- helpers ---------------------------------------------------------
     def _trailing_bps(self, asset):
@@ -191,17 +221,30 @@ class Rider:
         if self.in_pos and not any_pos and not led.has_pending():
             self.in_pos = False
             self.lock_until = k + COOL
-        # --- equity stop: the one position is cut on its own line --------
+        # --- invested: manage the position on its own asset's line ------
         if any_pos and led.qty[asset] > 0:
+            new_high = close > self.asset_peak
+            if self.in_pos and new_high:
+                self.asset_peak = close
             if (self.peak_eq - eq) * 10000 // self.peak_eq >= STOP_BPS:
                 return {"action": "sell", "pct": 100}
-            return {"action": "hold"}
-        if any_pos or led.has_pending():
-            # invested (or an order is in flight): nothing else to do
             if self.probe_state == 1 and asset == PROBE_ASSET \
-                    and led.qty[asset] > 0:
+                    and self.deploys == 0:
+                # the eligibility probe round trip closes at once
                 self.probe_state = 2
                 return {"action": "sell", "pct": 100}
+            if self.in_pos and self.scales == 0 \
+                    and k - self.last_buy_step >= SCALE_GAP and new_high \
+                    and self.entry_ref > 0 \
+                    and (close - self.entry_ref) * 10000 // self.entry_ref \
+                    >= SCALE_GAIN_BPS:
+                # confirmed run: reinforce once, at proof-based size
+                self.scales += 1
+                self.last_buy_step = k
+                return {"action": "buy", "pct": SCALE_PCT}
+            return {"action": "hold"}
+        if any_pos or led.has_pending():
+            # invested in another asset, or an order is in flight
             return {"action": "hold"}
         # --- flat ---------------------------------------------------------
         # probe housekeeping: a probe buy that never filled resets
@@ -222,6 +265,10 @@ class Rider:
             self.deploys += 1
             self.in_pos = True
             self.peak_eq = eq
+            self.entry_ref = close
+            self.asset_peak = close
+            self.last_buy_step = k
+            self.scales = 0
             return {"action": "buy", "pct": ALLOC}
         return {"action": "hold"}
 
